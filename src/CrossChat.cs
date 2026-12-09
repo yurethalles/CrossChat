@@ -16,7 +16,7 @@ using UnityEngine;
 
 namespace Dorn.CrossChat
 {
-    [BepInPlugin("Dorn.CrossChat", "CrossChat", "1.0.0")]
+    [BepInPlugin("Dorn.CrossChat", "CrossChat", "1.1.0")]
     public sealed class Plugin : BaseUnityPlugin
     {
         internal static Plugin Instance;
@@ -29,6 +29,10 @@ namespace Dorn.CrossChat
         internal ConfigEntry<bool> DryRun;
         internal ConfigEntry<int> DeliveryDelaySeconds;
         internal ConfigEntry<bool> SuppressServerBotWarnings;
+        internal ConfigEntry<bool> DiscordEnabled;
+        internal ConfigEntry<string> DiscordSecret;
+        private readonly ConcurrentQueue<string> discordQueue = new ConcurrentQueue<string>();
+        private readonly ConcurrentDictionary<string, DateTime> discordSeen = new ConcurrentDictionary<string, DateTime>();
 
         private readonly ConcurrentDictionary<string, DateTime> seen = new ConcurrentDictionary<string, DateTime>();
         private readonly ConcurrentQueue<Action> mainThread = new ConcurrentQueue<Action>();
@@ -55,9 +59,11 @@ namespace Dorn.CrossChat
             DeliveryDelaySeconds = Config.Bind("Test", "DeliveryDelaySeconds", 0, "Seconds to wait before publishing a received message. Use 120 for a solo visual test.");
             SuppressServerBotWarnings = Config.Bind("Log", "SuppressServerBotWarnings", true, "Hide only the harmless Character ID 0:0 warning for the internal Server Bot_0 peer.");
 
+            DiscordEnabled = Config.Bind("Discord", "Enabled", false, "Enable the external Discord bot bridge.");
+            DiscordSecret = Config.Bind("Discord", "SharedSecret", "CHANGE-ME", "Long random secret shared only with the Discord bot.");
             new Harmony("Dorn.CrossChat").PatchAll();
             cancellation = new CancellationTokenSource();
-            Logger.LogInfo("CrossChat 1.0.0 loaded. DryRun=" + DryRun.Value + ", Delay=" + DeliveryDelaySeconds.Value + "s");
+            Logger.LogInfo("CrossChat 1.1.0 loaded. DryRun=" + DryRun.Value + ", Delay=" + DeliveryDelaySeconds.Value + "s");
         }
 
         private void OnDestroy()
@@ -120,7 +126,18 @@ namespace Dorn.CrossChat
                 var body = new byte[length];
                 if (!await ReadExact(stream, body, token)) return;
                 var packet = Encoding.UTF8.GetString(body);
-                HandlePacket(packet);
+                if (packet.StartsWith("D1|", StringComparison.Ordinal))
+                {
+                    var response = HandleDiscordPacket(packet);
+                    if (response != null)
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(response);
+                        var size = BitConverter.GetBytes(IPAddress.HostToNetworkOrder(bytes.Length));
+                        await stream.WriteAsync(size, 0, size.Length, token);
+                        await stream.WriteAsync(bytes, 0, bytes.Length, token);
+                    }
+                }
+                else HandlePacket(packet);
             }
         }
 
@@ -172,6 +189,11 @@ namespace Dorn.CrossChat
         internal void ForwardShout(UserInfo user, string text)
         {
             if (!Enabled.Value || string.IsNullOrWhiteSpace(text) || IsBridgeMessage(text)) return;
+            if (DiscordEnabled.Value && DiscordSecret.Value != "CHANGE-ME" && !string.IsNullOrWhiteSpace(DiscordSecret.Value))
+            {
+                discordQueue.Enqueue(EncodeDiscord(LocalServerId.Value) + "|" + EncodeDiscord(user.Name) + "|" + EncodeDiscord(text));
+                while (discordQueue.Count > 500) { string discarded; discordQueue.TryDequeue(out discarded); }
+            }
             var id = Guid.NewGuid().ToString("N");
             var userPackage = new ZPackage();
             user.Serialize(ref userPackage);
@@ -181,6 +203,54 @@ namespace Dorn.CrossChat
             var signature = Sign(fields);
             Logger.LogInfo("Forwarding chat to " + PeerHost.Value + ":" + PeerPort.Value + ".");
             Task.Run(() => SendPacket(fields + "|" + signature));
+        }
+
+        private static string EncodeDiscord(string value)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(value ?? string.Empty));
+        }
+
+        private string DiscordSign(string data)
+        {
+            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(DiscordSecret.Value)))
+                return Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(data)));
+        }
+
+        // The bot polls each server. Authenticate requests, bind replies to the nonce and reject replays.
+        private string HandleDiscordPacket(string packet)
+        {
+            if (!Enabled.Value || !DiscordEnabled.Value || string.IsNullOrWhiteSpace(DiscordSecret.Value) || DiscordSecret.Value == "CHANGE-ME") return null;
+            var parts = packet.Split('|');
+            if (parts.Length != 7) return null;
+            var signed = string.Join("|", parts, 0, 6);
+            if (!FixedEquals(DiscordSign(signed), parts[6])) return null;
+            long timestamp;
+            if (!long.TryParse(parts[2], out timestamp) || Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp) > 120) return null;
+            if (parts[3].Length != 32 || !discordSeen.TryAdd(parts[3], DateTime.UtcNow)) return null;
+            foreach (var item in discordSeen) if ((DateTime.UtcNow - item.Value).TotalMinutes > 5) { DateTime ignored; discordSeen.TryRemove(item.Key, out ignored); }
+            if (parts[1] == "send")
+            {
+                try
+                {
+                    var name = Encoding.UTF8.GetString(Convert.FromBase64String(parts[4]));
+                    var text = Encoding.UTF8.GetString(Convert.FromBase64String(parts[5]));
+                    if (name.Length > 100 || text.Length > 1000 || string.IsNullOrWhiteSpace(text)) return null;
+                    if (!DryRun.Value) mainThread.Enqueue(() => PublishDiscord(name, text));
+                }
+                catch (FormatException) { return null; }
+            }
+            else if (parts[1] != "poll") return null;
+            string line;
+            var result = parts[1] == "poll" && discordQueue.TryDequeue(out line) ? line : "||";
+            var reply = "D1|" + parts[3] + "|" + result;
+            return reply + "|" + DiscordSign(reply);
+        }
+
+        private void PublishDiscord(string name, string text)
+        {
+            if (ZRoutedRpc.instance == null) return;
+            ZRoutedRpc.instance.InvokeRoutedRPC(ZRoutedRpc.Everybody, DisplayRpcName,
+                "[Discord] " + SanitizeForChat(name), SanitizeForChat(text));
         }
 
         private async Task SendPacket(string packet)

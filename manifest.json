@@ -1,0 +1,6 @@
+{
+    "name": "CrossChat",
+    "version_number": "1.1.0",
+    "description": "Links Valheim global chat across servers with optional Discord integration.",
+    "dependencies": []
+}

@@ -88,6 +88,20 @@ DeliveryDelaySeconds = 0
 
 Only `/s` (`Shout`) messages are bridged. Say, whisper, ping and other chat modes remain local.
 
+## Discord bot integration
+
+The separate CrossChat-Bot project can connect to each server's existing listener and bridge a Discord channel in both directions. On each server, configure:
+
+```ini
+[Discord]
+Enabled = true
+SharedSecret = REPLACE_WITH_A_LONG_RANDOM_BOT_SECRET
+```
+
+Configure the corresponding listener address, port and Discord secret in the bot. Use a separate secret from `[Security] SharedSecret`; the two servers may have different bot secrets. The bot must connect to both servers so that Discord messages reach both, and each server sends only its own local `/s` messages to the bot. Install the updated plugin on servers and clients.
+
+The bot protocol authenticates messages but **does not encrypt network traffic**. Use a private network, VPN or TLS tunnel; do not expose the protocol directly over the public internet. Queueing is in memory and messages may be lost during disconnections or restarts. Attachments are represented by text notices, not transferred. The D1 protocol requires this version of the plugin and a compatible CrossChat-Bot.
+
 ## Source
 
 The complete plugin source is currently in [src/CrossChat.cs](src/CrossChat.cs). It includes the chat capture, direct TCP bridge, packet authentication, client display RPC, Marketplace integration and warning filter.
