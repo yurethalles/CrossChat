@@ -1,0 +1,4 @@
+# Local release artifacts
+/build/
+/manifest.json
+/CHANGELOG.md
