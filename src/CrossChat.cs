@@ -16,7 +16,7 @@ using UnityEngine;
 
 namespace Dorn.CrossChat
 {
-    [BepInPlugin("Dorn.CrossChat", "CrossChat", "1.1.0")]
+    [BepInPlugin("Dorn.CrossChat", "CrossChat", "1.1.1")]
     public sealed class Plugin : BaseUnityPlugin
     {
         internal static Plugin Instance;
@@ -63,7 +63,7 @@ namespace Dorn.CrossChat
             DiscordSecret = Config.Bind("Discord", "SharedSecret", "CHANGE-ME", "Long random secret shared only with the Discord bot.");
             new Harmony("Dorn.CrossChat").PatchAll();
             cancellation = new CancellationTokenSource();
-            Logger.LogInfo("CrossChat 1.1.0 loaded. DryRun=" + DryRun.Value + ", Delay=" + DeliveryDelaySeconds.Value + "s");
+            Logger.LogInfo("CrossChat 1.1.1 loaded. DryRun=" + DryRun.Value + ", Delay=" + DeliveryDelaySeconds.Value + "s");
         }
 
         private void OnDestroy()
@@ -354,7 +354,10 @@ namespace Dorn.CrossChat
             try
             {
                 var displayChat = GetDisplayChat();
-                displayChat.AddString(title, text, Talker.Type.Shout, false);
+                // Valheim uppercases Shout messages; Discord text should keep its original casing.
+                var chatType = title.StartsWith("[Discord] ", StringComparison.Ordinal)
+                    ? Talker.Type.Normal : Talker.Type.Shout;
+                displayChat.AddString(title, text, chatType, false);
                 ShowDisplayChat(displayChat);
                 Logger.LogInfo("Displayed remote chat line from " + title + " using " +
                     (displayChat == Chat.instance ? "Valheim chat" : "Marketplace KG Chat") + ".");
